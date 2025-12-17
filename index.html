@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Flag-or-Die Minesweeper</title>
+  <title>Minesweeper</title>
   <style>
     :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
     body { margin: 0; background: #0b0f14; color: #e8eef7; display: grid; place-items: center; min-height: 100vh; }
@@ -44,7 +44,6 @@
     .leaderRow:last-child { border-bottom: none; }
     .muted { opacity: .8; font-size: 13px; }
 
-    /* modal */
     .modalBack { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; place-items: center; padding: 18px; }
     .modal { width: min(600px, 94vw); background: #0f1722; border: 1px solid #233246; border-radius: 16px; box-shadow: 0 20px 50px rgba(0,0,0,.5); padding: 16px; display: grid; gap: 12px; }
     .modal h2 { margin: 0; font-size: 20px; }
@@ -87,7 +86,6 @@
         </label>
 
         <button id="newBtn">New Game</button>
-        <button id="resetScoresBtn" title="Clears local leaderboard">Reset Scores</button>
       </div>
 
       <div class="status">
@@ -114,7 +112,7 @@
       </div>
 
       <div class="panel">
-        <h3>🏆 Leaderboards</h3>
+        <h3>🏆 Global Leaderboards</h3>
         <div class="muted">Incremental has <b>two</b>: highest level & fastest to reach level (10×10+).</div>
         <div style="height:10px;"></div>
 
@@ -150,16 +148,15 @@
     </div>
   </div>
 
-  <!-- Risk modal -->
   <div id="modalBack" class="modalBack">
     <div class="modal">
-      <h2 id="modalTitle">Level cleared ✅</h2>
+      <h2>Level cleared ✅</h2>
       <div class="stats">
         <span class="pill">Run time: <b id="mTime">—</b></span>
         <span class="pill">Run moves: <b id="mMoves">—</b></span>
         <span class="pill">Best level: <b id="mBest">—</b></span>
       </div>
-      <div class="muted" id="modalText">
+      <div class="muted">
         Cash out to save your run. Risk it to go higher — but nothing saves unless you cash out later.
       </div>
 
@@ -181,13 +178,91 @@
   </div>
 
 <script>
-(() => {
-  // DOM
+(async () => {
+  // ------------------ API (global leaderboard) ------------------
+  const API_CACHE_KEY = "minesweeper:apiBase";
+
+  // Add likely candidates so you don’t have to hand-edit domains
+  const API_CANDIDATES = [
+    localStorage.getItem(API_CACHE_KEY),
+    // common worker naming you’ve used
+    "https://jack.marnerthetrue.workers.dev",
+    "https://jack.marnermetrue.workers.dev",
+    "https://minesweeper.marnerthetrue.workers.dev",
+    "https://minesweeper.marnermetrue.workers.dev",
+  ].filter(Boolean);
+
+  let API_BASE = null;
+
+  const withTimeout = async (ms, fn) => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    try { return await fn(c.signal); }
+    finally { clearTimeout(t); }
+  };
+
+  const tryPing = async (base) => {
+    base = String(base || "").replace(/\/+$/, "");
+    try {
+      const res = await withTimeout(2500, (signal) =>
+        fetch(base + "/api/ping", { signal, mode: "cors" })
+      );
+      if (!res.ok) return null;
+      const j = await res.json().catch(() => null);
+      if (!j?.ok) return null;
+      return base;
+    } catch {
+      return null;
+    }
+  };
+
+  const ensureApi = async () => {
+    if (API_BASE) return true;
+    const tried = new Set();
+    for (const c of API_CANDIDATES) {
+      const key = String(c || "");
+      if (!key || tried.has(key)) continue;
+      tried.add(key);
+      const ok = await tryPing(key);
+      if (ok) {
+        API_BASE = ok;
+        localStorage.setItem(API_CACHE_KEY, API_BASE);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const apiGetLeaderboard = async (type, key, limit = 10) => {
+    const ok = await ensureApi();
+    if (!ok) return { ok:false, results:[] };
+
+    const u = API_BASE + `/api/leaderboard?type=${encodeURIComponent(type)}&key=${encodeURIComponent(key)}&limit=${encodeURIComponent(limit)}`;
+    const res = await fetch(u, { mode: "cors" });
+    if (!res.ok) throw new Error("Leaderboard fetch failed");
+    const results = await res.json();
+    return { ok:true, results: Array.isArray(results) ? results : [] };
+  };
+
+  const apiSubmitScore = async (payload) => {
+    const ok = await ensureApi();
+    if (!ok) return { ok:false };
+
+    const res = await fetch(API_BASE + "/api/score", {
+      method: "POST",
+      mode: "cors",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return { ok:false };
+    return await res.json().catch(() => ({ ok:true }));
+  };
+
+  // ------------------ DOM ------------------
   const gridEl = document.getElementById("grid");
   const diffEl = document.getElementById("difficulty");
   const incEl = document.getElementById("incremental");
   const newBtn = document.getElementById("newBtn");
-  const resetScoresBtn = document.getElementById("resetScoresBtn");
 
   const playerNameEl = document.getElementById("playerName");
   const customFields = document.getElementById("customFields");
@@ -210,7 +285,6 @@
   const lbTargetEl = document.getElementById("lbTarget");
   const targetWrap = document.getElementById("targetWrap");
 
-  // modal
   const modalBack = document.getElementById("modalBack");
   const mTime = document.getElementById("mTime");
   const mMoves = document.getElementById("mMoves");
@@ -219,7 +293,6 @@
   const btnRisk = document.getElementById("btnRisk");
   const btnClose = document.getElementById("btnClose");
 
-  // name box inside modal
   const nameBox = document.getElementById("nameBox");
   const currentNameLabel = document.getElementById("currentNameLabel");
   const saveNameInput = document.getElementById("saveNameInput");
@@ -232,10 +305,10 @@
     hard:   { w: 30, h: 16, mines: 99 }
   };
 
-  // Feature removed: flags never kill you
-  const RULE = "FLAGS_DONT_KILL";
+  // version tag (so old rules don’t mix)
+  const RULE = "FLAGS_DONT_KILL_V1";
 
-  // GAME STATE
+  // ------------------ GAME STATE ------------------
   let w, h, mines;
   let board = [];
   let firstInteraction = true;
@@ -246,46 +319,39 @@
   let moves = 0;
   let safeRevealed = 0;
 
-  // incremental run state
-  let incSize = 4; // starts at 4×4
+  let incSize = 4;
   const INC_CAP = 24;
-  const SAVE_SPLITS_FROM = 10; // save level times for 10×10+
+  const SAVE_SPLITS_FROM = 10;
 
   let runActive = false;
   let runSaved = false;
   let runStartMs = 0;
   let runMoves = 0;
 
-  // best cleared
   let runBestSize = 0;
   let runBestAtMs = 0;
   let runBestAtMoves = 0;
 
-  // prevent duplicate split saves in same run
   const clearedInRun = new Set();
 
-  // timer
   let timerId = null;
 
-  // leaderboard storage
-  const SCORE_KEY = "flag-or-die-minesweeper:scores:v4";
+  const nowMs = () => performance.now();
+  const clamp = (n,a,b) => Math.max(a, Math.min(b, n));
+  const setState = (t) => { stateLabel.textContent = t; };
 
-  function nowMs(){ return performance.now(); }
-  function clamp(n,a,b){ return Math.max(a, Math.min(b, n)); }
-  function setState(t){ stateLabel.textContent = t; }
+  const escapeHtml = (s) =>
+    String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-  function escapeHtml(s){
-    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  }
-
-  function playerName(){
+  const playerName = () => {
     const n = (playerNameEl.value || "").trim();
     return n.length ? n : "Player";
-  }
+  };
 
-  function idx(x, y) { return y * w + x; }
-  function inBounds(x, y) { return x >= 0 && y >= 0 && x < w && y < h; }
-  function neighbors(x, y) {
+  const idx = (x,y) => y*w + x;
+  const inBounds = (x,y) => x>=0 && y>=0 && x<w && y<h;
+
+  const neighbors = (x,y) => {
     const res = [];
     for (let dy=-1; dy<=1; dy++) for (let dx=-1; dx<=1; dx++) {
       if (dx===0 && dy===0) continue;
@@ -293,9 +359,9 @@
       if (inBounds(nx, ny)) res.push([nx, ny]);
     }
     return res;
-  }
+  };
 
-  function updateHUD() {
+  const updateHUD = () => {
     modeLabel.textContent = incEl.checked ? `Incremental (Level ${w}×${h})` : diffEl.value.toUpperCase();
     sizeLabel.textContent = `${w}×${h}`;
     minesLabel.textContent = mines;
@@ -303,26 +369,27 @@
     minesFlaggedLabel.textContent = minesFlagged;
     movesLabel.textContent = moves;
     savedLabel.textContent = incEl.checked ? (runSaved ? "YES" : "NO") : "—";
-  }
+  };
 
-  function runElapsedSeconds(){
+  const runElapsedSeconds = () => {
     if (!runStartMs) return 0;
     return (nowMs() - runStartMs) / 1000;
-  }
+  };
 
-  function startTimerLoop(){
+  const startTimerLoop = () => {
     if (timerId) return;
     timerId = setInterval(() => {
       timeLabel.textContent = `${runElapsedSeconds().toFixed(1)}s`;
     }, 100);
-  }
-  function stopTimerLoop(){
+  };
+
+  const stopTimerLoop = () => {
     if (!timerId) return;
     clearInterval(timerId);
     timerId = null;
-  }
+  };
 
-  function makeEmptyBoard() {
+  const makeEmptyBoard = () => {
     board = Array.from({ length: w*h }, (_, i) => ({
       x: i % w,
       y: Math.floor(i / w),
@@ -332,10 +399,9 @@
       adj: 0,
       el: null
     }));
-  }
+  };
 
-  function placeMines(avoidX, avoidY) {
-    // Guarantee: first click has 0 mines around it (3×3 safe)
+  const placeMines = (avoidX, avoidY) => {
     const forbidden = new Set([idx(avoidX, avoidY)]);
     for (const [nx, ny] of neighbors(avoidX, avoidY)) forbidden.add(idx(nx, ny));
 
@@ -356,9 +422,9 @@
       for (const [nx, ny] of neighbors(cell.x, cell.y)) if (board[idx(nx, ny)].mine) c++;
       cell.adj = c;
     }
-  }
+  };
 
-  function renderBoard() {
+  const renderBoard = () => {
     gridEl.innerHTML = "";
     gridEl.style.gridTemplateColumns = `repeat(${w}, 34px)`;
 
@@ -379,9 +445,9 @@
       cell.el = d;
       gridEl.appendChild(d);
     }
-  }
+  };
 
-  function revealCell(cell, showMine=false) {
+  const revealCell = (cell, showMine=false) => {
     if (!cell || cell.revealed) return;
     cell.revealed = true;
     cell.el.classList.add("revealed");
@@ -401,9 +467,9 @@
         cell.el.textContent = "";
       }
     }
-  }
+  };
 
-  function floodReveal(startX, startY) {
+  const floodReveal = (startX, startY) => {
     const start = board[idx(startX, startY)];
     const q = [start];
     const seen = new Set([idx(startX, startY)]);
@@ -425,9 +491,9 @@
         }
       }
     }
-  }
+  };
 
-  function ensureFirstActionSetsRun(x, y){
+  const ensureFirstActionSetsRun = (x, y) => {
     if (!firstInteraction) return;
     firstInteraction = false;
 
@@ -451,94 +517,223 @@
     setState("Playing");
     placeMines(x, y);
     updateHUD();
-  }
+  };
 
-  // ---------- Save-name popup logic ----------
-  let pendingSave = null; // { kind: "run"|"split", payload: {...}, onDone: fn }
+  // ---- save-name popup
+  let pendingSave = null;
 
-  function openNamePickerForSave(kind, payload, onDone){
-    pendingSave = { kind, payload, onDone };
-
-    const cur = playerName();
-    currentNameLabel.textContent = `"${cur}"`;
+  const openNamePickerForSave = (payload, onDone) => {
+    pendingSave = { payload, onDone };
+    currentNameLabel.textContent = `"${playerName()}"`;
     saveNameInput.value = "";
-
     nameBox.style.display = "grid";
     modalBack.style.display = "grid";
-  }
+  };
 
-  function resolveSaveWithName(chosenName){
+  const resolveSaveWithName = (chosenName) => {
     const name = (chosenName || "").trim() || "Player";
-    const { onDone } = pendingSave || {};
+    const p = pendingSave;
     pendingSave = null;
     nameBox.style.display = "none";
-    if (onDone) onDone(name);
-  }
+    if (p?.onDone) Promise.resolve(p.onDone(name, p.payload)).catch(() => {});
+  };
 
   btnUseCurrent.addEventListener("click", () => resolveSaveWithName(playerName()));
   btnUseNew.addEventListener("click", () => resolveSaveWithName(saveNameInput.value));
 
-  // ---------- Modal (cash/risk) ----------
-  function showRiskModal(){
+  // ---- modal
+  const showRiskModal = () => {
     mTime.textContent = `${runElapsedSeconds().toFixed(2)}s`;
     mMoves.textContent = `${runMoves}`;
     mBest.textContent = `${runBestSize}×${runBestSize}`;
     nameBox.style.display = "none";
     modalBack.style.display = "grid";
     stopTimerLoop();
-  }
-  function hideModal(){
+  };
+
+  const hideModal = () => {
     modalBack.style.display = "none";
     nameBox.style.display = "none";
     if (incEl.checked && runActive && !gameOver) startTimerLoop();
-  }
+  };
 
   btnClose.addEventListener("click", hideModal);
   modalBack.addEventListener("click", (e) => { if (e.target === modalBack) hideModal(); });
 
-  // ---------- End/win logic ----------
-  function checkWin(){
+  // ---- keys
+  const normalKey = () => {
+    const mode = (diffEl.value === "custom") ? "CUSTOM" : diffEl.value.toUpperCase();
+    return `NORMAL|${mode}|${w}x${h}|m${mines}|${RULE}`;
+  };
+
+  const runHighKey = () => `INC_HIGH|start4|${RULE}`;
+  const splitKey = (level) => `INC_FAST|L${level}|start4|${RULE}`;
+
+  // ---- API saves
+  const saveNormalScore = async (name) => {
+    const t = Math.round(runElapsedSeconds()*1000)/1000;
+    return apiSubmitScore({
+      type: "normal",
+      key: normalKey(),
+      name,
+      time: t,
+      moves
+    });
+  };
+
+  const saveRunHighScore = async (name, payload) => {
+    return apiSubmitScore({
+      type: "inc_high",
+      key: runHighKey(),
+      name,
+      best: payload.best,
+      time: payload.timeAtBest,
+      moves: payload.movesAtBest,
+      meta: { totalTime: payload.totalTime, totalMoves: payload.totalMoves }
+    });
+  };
+
+  const saveSplitScore = async (name, payload) => {
+    return apiSubmitScore({
+      type: "inc_fast",
+      key: splitKey(payload.level),
+      name,
+      level: payload.level,
+      time: payload.time,
+      moves: payload.moves
+    });
+  };
+
+  // ---- render leaderboard (global)
+  const renderLeaderboard = async () => {
+    leaderboardEl.innerHTML = `<div class="muted">Loading…</div>`;
+    targetWrap.style.display = (lbViewEl.value === "inc_fast") ? "" : "none";
+
+    try {
+      if (lbViewEl.value === "inc_high") {
+        const { ok, results } = await apiGetLeaderboard("inc_high", runHighKey(), 10);
+        if (!ok) {
+          leaderboardEl.innerHTML = `<div class="muted">Global leaderboard offline (API not reachable yet).</div>`;
+          return;
+        }
+
+        leaderboardEl.innerHTML = `<div class="muted">Incremental — Highest level reached (saved on Cash Out)</div>`;
+        if (!results.length) {
+          leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No saved runs yet.</div>`;
+          return;
+        }
+
+        results.forEach((e,i) => {
+          const row = document.createElement("div");
+          row.className = "leaderRow";
+          row.innerHTML = `
+            <div><b>#${i+1}</b> ${escapeHtml(e.name)} • <b>${e.best}×${e.best}</b></div>
+            <div>${Number(e.time).toFixed(2)}s • ${e.moves} moves</div>
+          `;
+          leaderboardEl.appendChild(row);
+        });
+        return;
+      }
+
+      if (lbViewEl.value === "inc_fast") {
+        const target = parseInt(lbTargetEl.value, 10);
+        const { ok, results } = await apiGetLeaderboard("inc_fast", splitKey(target), 10);
+        if (!ok) {
+          leaderboardEl.innerHTML = `<div class="muted">Global leaderboard offline (API not reachable yet).</div>`;
+          return;
+        }
+
+        leaderboardEl.innerHTML = `<div class="muted">Incremental — Fastest to reach ${target}×${target}</div>`;
+        if (!results.length) {
+          leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No times saved for ${target}×${target} yet.</div>`;
+          return;
+        }
+
+        results.forEach((e,i) => {
+          const row = document.createElement("div");
+          row.className = "leaderRow";
+          row.innerHTML = `
+            <div><b>#${i+1}</b> ${escapeHtml(e.name)}</div>
+            <div>${Number(e.time).toFixed(2)}s • ${e.moves} moves</div>
+          `;
+          leaderboardEl.appendChild(row);
+        });
+        return;
+      }
+
+      // normal
+      const { ok, results } = await apiGetLeaderboard("normal", normalKey(), 10);
+      if (!ok) {
+        leaderboardEl.innerHTML = `<div class="muted">Global leaderboard offline (API not reachable yet).</div>`;
+        return;
+      }
+
+      leaderboardEl.innerHTML = `<div class="muted">Normal — Best time for this board (wins only)</div>`;
+      if (!results.length) {
+        leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No scores yet for this board.</div>`;
+        return;
+      }
+
+      results.forEach((e,i) => {
+        const row = document.createElement("div");
+        row.className = "leaderRow";
+        row.innerHTML = `
+          <div><b>#${i+1}</b> ${escapeHtml(e.name)}</div>
+          <div>${Number(e.time).toFixed(2)}s • ${e.moves} moves</div>
+        `;
+        leaderboardEl.appendChild(row);
+      });
+    } catch {
+      leaderboardEl.innerHTML = `<div class="muted">Global leaderboard error (check Worker is deployed + /api/init ran).</div>`;
+    }
+  };
+
+  // ---- win/lose
+  const checkWin = () => {
     if (gameOver) return;
     const totalSafe = (w*h) - mines;
     if ((mines > 0 && minesFlagged === mines) || (safeRevealed >= totalSafe)) {
       endBoard(true, "Level cleared ✅");
     }
-  }
+  };
 
-  function maybeRecordSplitForLevel(levelN){
+  const maybeRecordSplitForLevel = (levelN) => {
     if (levelN < SAVE_SPLITS_FROM) return;
-    const key = `L${levelN}`;
-    if (clearedInRun.has(key)) return;
-    clearedInRun.add(key);
+    const k = `L${levelN}`;
+    if (clearedInRun.has(k)) return;
+    clearedInRun.add(k);
 
-    const splitPayload = {
+    const payload = {
       level: levelN,
       time: Math.round(runElapsedSeconds()*1000)/1000,
       moves: runMoves
     };
 
-    openNamePickerForSave("split", splitPayload, (name) => {
-      saveSplitScore(name, splitPayload);
-      renderLeaderboard();
+    openNamePickerForSave(payload, async (name, pl) => {
+      await saveSplitScore(name, pl);
+      await renderLeaderboard();
       showRiskModal();
     });
-  }
+  };
 
-  function endBoard(win, msg){
+  const endBoard = (win, msg) => {
     gameOver = true;
     setState(msg);
 
     for (const c of board) if (c.mine) revealCell(c, true);
 
-    // NORMAL MODE: ✅ only save on WIN
+    // Normal: save ONLY on win
     if (!incEl.checked) {
-      if (win) saveNormalScore(playerName());
-      renderLeaderboard();
+      if (win) {
+        void (async () => { await saveNormalScore(playerName()); await renderLeaderboard(); })();
+      } else {
+        void renderLeaderboard();
+      }
       stopTimerLoop();
       return;
     }
 
-    // INCREMENTAL MODE:
+    // Incremental:
     if (win) {
       if (w > runBestSize) {
         runBestSize = w;
@@ -553,7 +748,6 @@
 
       showRiskModal();
     } else {
-      // lose while risking => run dies, nothing saved
       stopTimerLoop();
       runActive = false;
       runStartMs = 0;
@@ -564,14 +758,14 @@
       runSaved = false;
       updateHUD();
     }
-  }
+  };
 
-  function handleReveal(x, y){
+  const handleReveal = (x,y) => {
     if (gameOver) return;
-    const cell = board[idx(x, y)];
+    const cell = board[idx(x,y)];
     if (cell.flagged || cell.revealed) return;
 
-    ensureFirstActionSetsRun(x, y);
+    ensureFirstActionSetsRun(x,y);
 
     moves++;
     if (incEl.checked) runMoves++;
@@ -583,16 +777,16 @@
       return;
     }
 
-    floodReveal(x, y);
+    floodReveal(x,y);
     checkWin();
-  }
+  };
 
-  function handleFlag(x, y){
+  const handleFlag = (x,y) => {
     if (gameOver) return;
-    const cell = board[idx(x, y)];
+    const cell = board[idx(x,y)];
     if (cell.revealed) return;
 
-    ensureFirstActionSetsRun(x, y);
+    ensureFirstActionSetsRun(x,y);
 
     moves++;
     if (incEl.checked) runMoves++;
@@ -614,9 +808,9 @@
 
     updateHUD();
     checkWin();
-  }
+  };
 
-  // ---------- Cash out vs risk buttons ----------
+  // ---- cash/risk
   btnCash.addEventListener("click", () => {
     const payload = {
       best: runBestSize,
@@ -626,10 +820,10 @@
       totalMoves: runMoves
     };
 
-    openNamePickerForSave("run", payload, (name) => {
-      saveRunHighScore(name, payload);
+    openNamePickerForSave(payload, async (name, pl) => {
+      await saveRunHighScore(name, pl);
       runSaved = true;
-      renderLeaderboard();
+      await renderLeaderboard();
 
       runActive = false;
       stopTimerLoop();
@@ -646,8 +840,8 @@
     startIncrementalLevel();
   });
 
-  // ---------- Mode starters ----------
-  function resetBoardState(){
+  // ---- mode start
+  const resetBoardState = () => {
     firstInteraction = true;
     gameOver = false;
     flags = 0;
@@ -658,9 +852,9 @@
     renderBoard();
     updateHUD();
     setState("Ready");
-  }
+  };
 
-  function readNormalConfig(){
+  const readNormalConfig = () => {
     if (diffEl.value === "custom") {
       customFields.style.display = "";
       const cw = clamp(parseInt(cwEl.value || "12", 10), 4, 40);
@@ -673,9 +867,9 @@
       const d = DIFF[diffEl.value];
       return { ...d, label: diffEl.value.toUpperCase() };
     }
-  }
+  };
 
-  function startNormal(){
+  const startNormal = () => {
     stopTimerLoop();
     const cfg = readNormalConfig();
     w = cfg.w; h = cfg.h; mines = cfg.mines;
@@ -688,9 +882,9 @@
     timeLabel.textContent = "0.0s";
     modeLabel.textContent = cfg.label;
     resetBoardState();
-  }
+  };
 
-  function startIncremental(){
+  const startIncremental = () => {
     stopTimerLoop();
     runActive = false; runSaved = false;
     runStartMs = 0; runMoves = 0;
@@ -700,202 +894,25 @@
     timeLabel.textContent = "0.0s";
     incSize = 4;
     startIncrementalLevel();
-  }
+  };
 
-  function startIncrementalLevel(){
+  const startIncrementalLevel = () => {
     const n = clamp(incSize, 4, INC_CAP);
     w = n; h = n;
     mines = Math.floor(w*h*0.16);
     mines = Math.min(mines, w*h - 1);
     modeLabel.textContent = `Incremental (Level ${w}×${h})`;
     resetBoardState();
-  }
+  };
 
-  function newGame(){
+  const newGame = () => {
     hideModal();
     if (incEl.checked) startIncremental();
     else startNormal();
-    renderLeaderboard();
-  }
+    void renderLeaderboard();
+  };
 
-  // ---------- Leaderboard storage ----------
-  function loadScores(){
-    try { return JSON.parse(localStorage.getItem(SCORE_KEY) || "[]"); }
-    catch { return []; }
-  }
-  function saveScores(list){
-    localStorage.setItem(SCORE_KEY, JSON.stringify(list));
-  }
-
-  // Normal board best time
-  function normalKey(){
-    const mode = (diffEl.value === "custom") ? "CUSTOM" : diffEl.value.toUpperCase();
-    return `NORMAL|${mode}|${w}x${h}|m${mines}|${RULE}`;
-  }
-  function saveNormalScore(name){
-    const t = Math.round(runElapsedSeconds()*1000)/1000;
-    const entry = { type:"normal", key: normalKey(), name, time: t, moves, when: Date.now() };
-    let list = loadScores();
-    const same = list.findIndex(e => e.type==="normal" && e.key===entry.key && e.name===entry.name);
-    if (same >= 0) {
-      const old = list[same];
-      const better = (entry.time < old.time) || (entry.time === old.time && entry.moves < old.moves);
-      if (better) list[same] = entry;
-    } else list.push(entry);
-    if (list.length > 600) list = list.slice(-600);
-    saveScores(list);
-  }
-
-  // Incremental leaderboard #1: Highest level reached (saved ONLY on cash-out)
-  function runHighKey(){
-    return `INC_HIGH|start4|${RULE}`;
-  }
-  function saveRunHighScore(name, payload){
-    const entry = {
-      type: "inc_high",
-      key: runHighKey(),
-      name,
-      best: payload.best,
-      timeAtBest: payload.timeAtBest,
-      movesAtBest: payload.movesAtBest,
-      totalTime: payload.totalTime,
-      totalMoves: payload.totalMoves,
-      when: Date.now()
-    };
-
-    let list = loadScores();
-    const same = list.findIndex(e => e.type==="inc_high" && e.key===entry.key && e.name===entry.name);
-
-    const better =
-      same < 0 ||
-      (entry.best > list[same].best) ||
-      (entry.best === list[same].best && entry.timeAtBest < list[same].timeAtBest) ||
-      (entry.best === list[same].best && entry.timeAtBest === list[same].timeAtBest && entry.movesAtBest < list[same].movesAtBest);
-
-    if (same >= 0) {
-      if (better) list[same] = entry;
-    } else {
-      list.push(entry);
-    }
-
-    if (list.length > 600) list = list.slice(-600);
-    saveScores(list);
-  }
-
-  // Incremental leaderboard #2: Fastest time to reach a target level (10×10+)
-  function splitKey(level){
-    return `INC_FAST|L${level}|start4|${RULE}`;
-  }
-  function saveSplitScore(name, payload){
-    const entry = {
-      type: "inc_fast",
-      key: splitKey(payload.level),
-      name,
-      level: payload.level,
-      time: payload.time,
-      moves: payload.moves,
-      when: Date.now()
-    };
-
-    let list = loadScores();
-    const same = list.findIndex(e => e.type==="inc_fast" && e.key===entry.key && e.name===entry.name);
-
-    const better =
-      same < 0 ||
-      (entry.time < list[same].time) ||
-      (entry.time === list[same].time && entry.moves < list[same].moves);
-
-    if (same >= 0) {
-      if (better) list[same] = entry;
-    } else {
-      list.push(entry);
-    }
-
-    if (list.length > 600) list = list.slice(-600);
-    saveScores(list);
-  }
-
-  function renderLeaderboard(){
-    const list = loadScores();
-    leaderboardEl.innerHTML = "";
-    targetWrap.style.display = (lbViewEl.value === "inc_fast") ? "" : "none";
-
-    if (lbViewEl.value === "inc_high") {
-      const key = runHighKey();
-      const top = list
-        .filter(e => e.type==="inc_high" && e.key===key)
-        .sort((a,b) => (b.best - a.best) || (a.timeAtBest - b.timeAtBest) || (a.movesAtBest - b.movesAtBest))
-        .slice(0, 10);
-
-      leaderboardEl.innerHTML += `<div class="muted">Incremental — Highest level reached (saved on Cash Out)</div>`;
-      if (!top.length) {
-        leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No saved runs yet. Clear levels and Cash Out 😈</div>`;
-        return;
-      }
-
-      top.forEach((e,i) => {
-        const row = document.createElement("div");
-        row.className = "leaderRow";
-        row.innerHTML = `
-          <div><b>#${i+1}</b> ${escapeHtml(e.name)} • <b>${e.best}×${e.best}</b></div>
-          <div>${Number(e.timeAtBest).toFixed(2)}s • ${e.movesAtBest} moves</div>
-        `;
-        leaderboardEl.appendChild(row);
-      });
-      return;
-    }
-
-    if (lbViewEl.value === "inc_fast") {
-      const target = parseInt(lbTargetEl.value, 10);
-      const key = splitKey(target);
-      const top = list
-        .filter(e => e.type==="inc_fast" && e.key===key)
-        .sort((a,b) => (a.time - b.time) || (a.moves - b.moves))
-        .slice(0, 10);
-
-      leaderboardEl.innerHTML += `<div class="muted">Incremental — Fastest to reach ${target}×${target} (saved when you clear it)</div>`;
-      if (!top.length) {
-        leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No times saved for ${target}×${target} yet.</div>`;
-        return;
-      }
-
-      top.forEach((e,i) => {
-        const row = document.createElement("div");
-        row.className = "leaderRow";
-        row.innerHTML = `
-          <div><b>#${i+1}</b> ${escapeHtml(e.name)}</div>
-          <div>${Number(e.time).toFixed(2)}s • ${e.moves} moves</div>
-        `;
-        leaderboardEl.appendChild(row);
-      });
-      return;
-    }
-
-    // normal
-    const key = normalKey();
-    const top = list
-      .filter(e => e.type==="normal" && e.key===key)
-      .sort((a,b) => (a.time - b.time) || (a.moves - b.moves))
-      .slice(0, 10);
-
-    leaderboardEl.innerHTML += `<div class="muted">Normal — Best time for this board (wins only)</div>`;
-    if (!top.length) {
-      leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No scores yet for this board.</div>`;
-      return;
-    }
-
-    top.forEach((e,i) => {
-      const row = document.createElement("div");
-      row.className = "leaderRow";
-      row.innerHTML = `
-        <div><b>#${i+1}</b> ${escapeHtml(e.name)}</div>
-        <div>${Number(e.time).toFixed(2)}s • ${e.moves} moves</div>
-      `;
-      leaderboardEl.appendChild(row);
-    });
-  }
-
-  // ---------- UI wiring ----------
+  // ---- UI wiring
   newBtn.addEventListener("click", newGame);
   incEl.addEventListener("change", newGame);
 
@@ -907,27 +924,24 @@
     if (diffEl.value === "custom" && !incEl.checked) newGame();
   }));
 
-  lbViewEl.addEventListener("change", renderLeaderboard);
-  lbTargetEl.addEventListener("change", renderLeaderboard);
-
-  resetScoresBtn.addEventListener("click", () => {
-    localStorage.removeItem(SCORE_KEY);
-    renderLeaderboard();
-  });
+  lbViewEl.addEventListener("change", () => void renderLeaderboard());
+  lbTargetEl.addEventListener("change", () => void renderLeaderboard());
 
   window.addEventListener("keydown", (e) => {
     if (e.key.toLowerCase() === "r") newGame();
     if (e.key === "Escape") hideModal();
   });
 
-  // boot: name saved locally + private default
-  const savedName = localStorage.getItem("flag-or-die-minesweeper:name");
+  // boot: remember name locally (private)
+  const savedName = localStorage.getItem("minesweeper:name");
   if (savedName) playerNameEl.value = savedName;
   if (!playerNameEl.value.trim()) playerNameEl.value = "Player";
   playerNameEl.addEventListener("input", () => {
-    localStorage.setItem("flag-or-die-minesweeper:name", playerName());
+    localStorage.setItem("minesweeper:name", playerName());
   });
 
+  // warm up API + render
+  await ensureApi();
   newGame();
 })();
 </script>
