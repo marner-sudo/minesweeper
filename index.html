@@ -31,7 +31,7 @@
     .cell:hover { border-color: #3a5272; }
     .cell.revealed { background: #0b1320; border-color: #22344a; cursor: default; }
     .cell.flagged { background: #132238; border-color: #2e4664; }
-    .cell.mine.revealed, .cell.badflag.revealed { background: #2a1020; border-color: #6b2b4d; }
+    .cell.mine.revealed { background: #2a1020; border-color: #6b2b4d; }
     .num1 { color: #8ab4ff; } .num2 { color: #7dffb6; } .num3 { color: #ff8aa3; } .num4 { color: #c6a7ff; }
     .num5 { color: #ffc48a; } .num6 { color: #8afff5; } .num7 { color: #d3d7e3; } .num8 { color: #a5b4c8; }
     .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 6px; border-radius: 8px; border: 1px solid #233246; background: #0b1320; }
@@ -84,11 +84,6 @@
         <label class="pill">
           <input type="checkbox" id="incremental" />
           Incremental (starts 4×4 → …)
-        </label>
-
-        <label class="pill">
-          <input type="checkbox" id="wrongFlagKills" checked />
-          Wrong flag = 💀
         </label>
 
         <button id="newBtn">New Game</button>
@@ -191,7 +186,6 @@
   const gridEl = document.getElementById("grid");
   const diffEl = document.getElementById("difficulty");
   const incEl = document.getElementById("incremental");
-  const wrongFlagKillsEl = document.getElementById("wrongFlagKills");
   const newBtn = document.getElementById("newBtn");
   const resetScoresBtn = document.getElementById("resetScoresBtn");
 
@@ -238,6 +232,9 @@
     hard:   { w: 30, h: 16, mines: 99 }
   };
 
+  // Feature removed: flags never kill you
+  const RULE = "FLAGS_DONT_KILL";
+
   // GAME STATE
   let w, h, mines;
   let board = [];
@@ -264,15 +261,14 @@
   let runBestAtMs = 0;
   let runBestAtMoves = 0;
 
-  // per-level split best in THIS run (for current session, not leaderboard)
-  // (leaderboard is stored separately)
-  const clearedInRun = new Set(); // track cleared levels to avoid duplicate split save prompts
+  // prevent duplicate split saves in same run
+  const clearedInRun = new Set();
 
   // timer
   let timerId = null;
 
   // leaderboard storage
-  const SCORE_KEY = "flag-or-die-minesweeper:scores:v3";
+  const SCORE_KEY = "flag-or-die-minesweeper:scores:v4";
 
   function nowMs(){ return performance.now(); }
   function clamp(n,a,b){ return Math.max(a, Math.min(b, n)); }
@@ -444,7 +440,7 @@
         runBestSize = 0;
         runBestAtMs = 0;
         runBestAtMoves = 0;
-        clearedInRun.clear?.(); // in case (older browsers ignore)
+        clearedInRun.clear();
       }
       startTimerLoop();
     } else {
@@ -467,17 +463,16 @@
     currentNameLabel.textContent = `"${cur}"`;
     saveNameInput.value = "";
 
-    // show name box ALWAYS (so you never save as Player by accident)
     nameBox.style.display = "grid";
     modalBack.style.display = "grid";
   }
 
   function resolveSaveWithName(chosenName){
     const name = (chosenName || "").trim() || "Player";
-    const { kind, payload, onDone } = pendingSave || {};
+    const { onDone } = pendingSave || {};
     pendingSave = null;
     nameBox.style.display = "none";
-    if (onDone) onDone(name, kind, payload);
+    if (onDone) onDone(name);
   }
 
   btnUseCurrent.addEventListener("click", () => resolveSaveWithName(playerName()));
@@ -488,7 +483,6 @@
     mTime.textContent = `${runElapsedSeconds().toFixed(2)}s`;
     mMoves.textContent = `${runMoves}`;
     mBest.textContent = `${runBestSize}×${runBestSize}`;
-    // hide name picker by default; we only show it when you actually SAVE
     nameBox.style.display = "none";
     modalBack.style.display = "grid";
     stopTimerLoop();
@@ -513,23 +507,19 @@
 
   function maybeRecordSplitForLevel(levelN){
     if (levelN < SAVE_SPLITS_FROM) return;
-    // avoid recording duplicates in same run if someone replays the same level
     const key = `L${levelN}`;
     if (clearedInRun.has(key)) return;
     clearedInRun.add(key);
 
-    // Save a "fastest to reach level" entry (time/moves at the moment you cleared it)
     const splitPayload = {
       level: levelN,
       time: Math.round(runElapsedSeconds()*1000)/1000,
-      moves: runMoves,
-      rule: wrongFlagKillsEl.checked ? "WRONGFLAGKILLS" : "WRONGFLAGSAFE"
+      moves: runMoves
     };
 
     openNamePickerForSave("split", splitPayload, (name) => {
       saveSplitScore(name, splitPayload);
       renderLeaderboard();
-      // After saving split, bring back the risk modal (so you can still cash/risk)
       showRiskModal();
     });
   }
@@ -540,30 +530,27 @@
 
     for (const c of board) if (c.mine) revealCell(c, true);
 
+    // NORMAL MODE: ✅ only save on WIN
     if (!incEl.checked) {
-      saveNormalScore(playerName());
+      if (win) saveNormalScore(playerName());
       renderLeaderboard();
       stopTimerLoop();
       return;
     }
 
+    // INCREMENTAL MODE:
     if (win) {
-      // update best level reached stats (for "highest level reached" leaderboard)
       if (w > runBestSize) {
         runBestSize = w;
         runBestAtMs = Math.round(runElapsedSeconds()*1000)/1000;
         runBestAtMoves = runMoves;
       }
 
-      // if level >= 10, save "fastest to reach this level" (but only via name-confirm popup)
       if (w >= SAVE_SPLITS_FROM) {
         maybeRecordSplitForLevel(w);
-        // NOTE: maybeRecordSplit will open name picker then reopen risk modal.
-        // We'll return here so we don't show the risk modal twice.
         return;
       }
 
-      // otherwise just show cash/risk
       showRiskModal();
     } else {
       // lose while risking => run dies, nothing saved
@@ -617,17 +604,7 @@
       flags++;
       cell.el.classList.add("flagged");
       cell.el.textContent = "🚩";
-
-      if (cell.mine) {
-        minesFlagged++;
-      } else {
-        if (wrongFlagKillsEl.checked) {
-          cell.el.classList.add("badflag");
-          revealCell(cell);
-          endBoard(false, "Wrong flag 💀");
-          return;
-        }
-      }
+      if (cell.mine) minesFlagged++;
     } else {
       flags--;
       cell.el.classList.remove("flagged");
@@ -641,23 +618,19 @@
 
   // ---------- Cash out vs risk buttons ----------
   btnCash.addEventListener("click", () => {
-    // Cash-out should SAVE "Highest level reached" run entry
     const payload = {
       best: runBestSize,
       timeAtBest: runBestAtMs,
       movesAtBest: runBestAtMoves,
       totalTime: Math.round(runElapsedSeconds()*1000)/1000,
-      totalMoves: runMoves,
-      rule: wrongFlagKillsEl.checked ? "WRONGFLAGKILLS" : "WRONGFLAGSAFE"
+      totalMoves: runMoves
     };
 
-    // ask name before saving
     openNamePickerForSave("run", payload, (name) => {
       saveRunHighScore(name, payload);
       runSaved = true;
       renderLeaderboard();
 
-      // end run
       runActive = false;
       stopTimerLoop();
       setState("Run saved 💾 (start a new run)");
@@ -670,7 +643,7 @@
   btnRisk.addEventListener("click", () => {
     hideModal();
     incSize = clamp(w + 1, 4, INC_CAP);
-    startIncrementalLevel(); // same run continues
+    startIncrementalLevel();
   });
 
   // ---------- Mode starters ----------
@@ -707,11 +680,10 @@
     const cfg = readNormalConfig();
     w = cfg.w; h = cfg.h; mines = cfg.mines;
 
-    // reset incremental run state
     runActive = false; runSaved = false;
     runStartMs = 0; runMoves = 0;
     runBestSize = 0; runBestAtMs = 0; runBestAtMoves = 0;
-    clearedInRun.clear?.();
+    clearedInRun.clear();
 
     timeLabel.textContent = "0.0s";
     modeLabel.textContent = cfg.label;
@@ -720,13 +692,10 @@
 
   function startIncremental(){
     stopTimerLoop();
-
-    // fresh run start
     runActive = false; runSaved = false;
     runStartMs = 0; runMoves = 0;
     runBestSize = 0; runBestAtMs = 0; runBestAtMoves = 0;
-    clearedInRun.clear?.();
-    clearedInRun.clear = clearedInRun.clear || function(){ this.forEach(()=>{}); }; // no-op fallback
+    clearedInRun.clear();
 
     timeLabel.textContent = "0.0s";
     incSize = 4;
@@ -760,9 +729,8 @@
 
   // Normal board best time
   function normalKey(){
-    const rule = wrongFlagKillsEl.checked ? "WRONGFLAGKILLS" : "WRONGFLAGSAFE";
     const mode = (diffEl.value === "custom") ? "CUSTOM" : diffEl.value.toUpperCase();
-    return `NORMAL|${mode}|${w}x${h}|m${mines}|${rule}`;
+    return `NORMAL|${mode}|${w}x${h}|m${mines}|${RULE}`;
   }
   function saveNormalScore(name){
     const t = Math.round(runElapsedSeconds()*1000)/1000;
@@ -780,8 +748,7 @@
 
   // Incremental leaderboard #1: Highest level reached (saved ONLY on cash-out)
   function runHighKey(){
-    const rule = wrongFlagKillsEl.checked ? "WRONGFLAGKILLS" : "WRONGFLAGSAFE";
-    return `INC_HIGH|start4|${rule}`;
+    return `INC_HIGH|start4|${RULE}`;
   }
   function saveRunHighScore(name, payload){
     const entry = {
@@ -799,15 +766,17 @@
     let list = loadScores();
     const same = list.findIndex(e => e.type==="inc_high" && e.key===entry.key && e.name===entry.name);
 
-    // better = higher level, then faster timeAtBest, then fewer movesAtBest
+    const better =
+      same < 0 ||
+      (entry.best > list[same].best) ||
+      (entry.best === list[same].best && entry.timeAtBest < list[same].timeAtBest) ||
+      (entry.best === list[same].best && entry.timeAtBest === list[same].timeAtBest && entry.movesAtBest < list[same].movesAtBest);
+
     if (same >= 0) {
-      const old = list[same];
-      const better =
-        (entry.best > old.best) ||
-        (entry.best === old.best && entry.timeAtBest < old.timeAtBest) ||
-        (entry.best === old.best && entry.timeAtBest === old.timeAtBest && entry.movesAtBest < old.movesAtBest);
       if (better) list[same] = entry;
-    } else list.push(entry);
+    } else {
+      list.push(entry);
+    }
 
     if (list.length > 600) list = list.slice(-600);
     saveScores(list);
@@ -815,8 +784,7 @@
 
   // Incremental leaderboard #2: Fastest time to reach a target level (10×10+)
   function splitKey(level){
-    const rule = wrongFlagKillsEl.checked ? "WRONGFLAGKILLS" : "WRONGFLAGSAFE";
-    return `INC_FAST|L${level}|start4|${rule}`;
+    return `INC_FAST|L${level}|start4|${RULE}`;
   }
   function saveSplitScore(name, payload){
     const entry = {
@@ -832,12 +800,16 @@
     let list = loadScores();
     const same = list.findIndex(e => e.type==="inc_fast" && e.key===entry.key && e.name===entry.name);
 
-    // better = faster time, then fewer moves
+    const better =
+      same < 0 ||
+      (entry.time < list[same].time) ||
+      (entry.time === list[same].time && entry.moves < list[same].moves);
+
     if (same >= 0) {
-      const old = list[same];
-      const better = (entry.time < old.time) || (entry.time === old.time && entry.moves < old.moves);
       if (better) list[same] = entry;
-    } else list.push(entry);
+    } else {
+      list.push(entry);
+    }
 
     if (list.length > 600) list = list.slice(-600);
     saveScores(list);
@@ -846,8 +818,6 @@
   function renderLeaderboard(){
     const list = loadScores();
     leaderboardEl.innerHTML = "";
-
-    // view toggles
     targetWrap.style.display = (lbViewEl.value === "inc_fast") ? "" : "none";
 
     if (lbViewEl.value === "inc_high") {
@@ -908,7 +878,7 @@
       .sort((a,b) => (a.time - b.time) || (a.moves - b.moves))
       .slice(0, 10);
 
-    leaderboardEl.innerHTML += `<div class="muted">Normal — Best time for this board</div>`;
+    leaderboardEl.innerHTML += `<div class="muted">Normal — Best time for this board (wins only)</div>`;
     if (!top.length) {
       leaderboardEl.innerHTML += `<div class="muted" style="margin-top:8px;">No scores yet for this board.</div>`;
       return;
